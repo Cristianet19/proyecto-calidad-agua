@@ -14,6 +14,7 @@
 #include "i2c_bus.h"
 #include "aht20.h"
 #include "bh1750.h"
+#include "vision.h"
 #include "led_status.h"
 #include "driver/gpio.h"
 #include "esp_pm.h"
@@ -77,6 +78,7 @@ static volatile TickType_t last_reading_tick;
 // Whether each real sensor was found at boot (set once in app_main, before the tasks start)
 static bool aht20_ok = false;
 static bool bh1750_ok = false;
+static bool vision_ok = false;
  
 // Classification thresholds (provisional: recalibrate with the real sensors)
 #define TDS_DOUBTFUL_PPM       300
@@ -437,6 +439,28 @@ static void heartbeat_timer_cb(TimerHandle_t timer)
     xQueueSend(mqtt_queue, &msg, 0);
 }
  
+// Debug only: repeats the I2C scan so it can be seen even if the serial monitor
+// connects late. Remove it once the Grove Vision is integrated.
+static void i2c_scan_task(void *pvParameters)
+{
+    // Give the serial monitor time to connect, so the first logs are not lost
+    vTaskDelay(pdMS_TO_TICKS(10000));
+
+    if (vision_ok) {
+        vision_recover();   // reboots the module if it was left in a bad state
+    }
+
+    while (1) {
+        if (vision_ok) {
+            vision_log_info();
+            if (vision_detect_once() != ESP_OK) {
+                vision_recover();   // if an inference gets stuck, reboot the module
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
+ 
 void app_main(void)
 {
     // Silence all components except our own tag
@@ -447,7 +471,8 @@ void app_main(void)
     esp_log_level_set("i2c_bus", ESP_LOG_INFO);
     esp_log_level_set("aht20", ESP_LOG_INFO);
     esp_log_level_set("bh1750", ESP_LOG_INFO);
- 
+    esp_log_level_set("vision", ESP_LOG_INFO);
+
     // Power management: scale the CPU frequency and enter light sleep when idle
 #ifdef CONFIG_PM_ENABLE
     esp_pm_config_esp32_t pm_config = {
@@ -460,10 +485,17 @@ void app_main(void)
 #else
     ESP_LOGW(TAG, "Power management NOT enabled: CONFIG_PM_ENABLE is missing");
 #endif
- 
+
     // Shared I2C bus (it must exist before any sensor driver)
     ESP_ERROR_CHECK(i2c_bus_init());
- 
+    i2c_bus_scan();   // debug only: remove it once the Grove Vision is integrated
+
+    // Grove Vision AI V1: attach it to the bus (the test runs later in i2c_scan_task)
+    vision_ok = (vision_init() == ESP_OK);
+    if (!vision_ok) {
+        ESP_LOGW(TAG, "vision_init failed: Grove Vision not attached to the bus");
+    }
+
     // Real sensors. If one is not found, the board keeps running and that value
     // stays at its last/default value (no reboot loop).
     esp_err_t err = aht20_init();
@@ -471,16 +503,16 @@ void app_main(void)
     if (!aht20_ok) {
         ESP_LOGW(TAG, "AHT20 not found (%s): temperature will not be real", esp_err_to_name(err));
     }
- 
+
     err = bh1750_init();
     bh1750_ok = (err == ESP_OK);
     if (!bh1750_ok) {
         ESP_LOGW(TAG, "BH1750 not found (%s): turbidity will not be real", esp_err_to_name(err));
     }
- 
+
     // Alert LED (starts turned off)
     led_status_init();
- 
+
     // TinyML model initialization
     if (ml_classifier_init()) {
         ESP_LOGI(TAG, "TinyML model initialized successfully");
@@ -488,13 +520,13 @@ void app_main(void)
     else {
         ESP_LOGE(TAG, "TinyML initialization failed");
     }
- 
+
     sensors_queue = xQueueCreate(10, sizeof(reading_t));
     if (sensors_queue == NULL) {
         ESP_LOGE(TAG, "Could not create the queue");
         return;
     }
- 
+
     mqtt_queue = xQueueCreate(10, sizeof(water_msg_t));
     if (mqtt_queue == NULL) {
         ESP_LOGE(TAG, "Could not create the mqtt queue");
@@ -505,26 +537,27 @@ void app_main(void)
         ESP_LOGE(TAG, "Could not create the sample semaphore");
         return;
     }
- 
+
     alert_off_sem = xSemaphoreCreateBinary();
     if (alert_off_sem == NULL) {
         ESP_LOGE(TAG, "Could not create the alert_off semaphore");
         return;
     }
     last_reading_tick = xTaskGetTickCount();
- 
+
     xTaskCreate(sensor_task,     "sensors",    4096, NULL, 5, NULL);
     xTaskCreate(processing_task, "processing", 8192, NULL, 4, NULL);
     xTaskCreate(alert_task,      "alert",      3072, NULL, 3, NULL);
+    //xTaskCreate(i2c_scan_task,   "i2c_scan",   3072, NULL, 2, NULL);
     button_init();
- 
+
     // WiFi init creates the event group that mqtt_task waits on,
     // so it must run before mqtt_task is created.
     // Sensing and processing are already running, so they never depend on the network.
     wifi_manager_init();
- 
+
     xTaskCreate(mqtt_task, "mqtt", 4096, NULL, 3, NULL);
- 
+
     TimerHandle_t hb_timer = xTimerCreate("heartbeat", pdMS_TO_TICKS(HEARTBEAT_PERIOD_MS),
                                           pdTRUE, NULL, heartbeat_timer_cb);
     if (hb_timer == NULL || xTimerStart(hb_timer, 0) != pdPASS) {
