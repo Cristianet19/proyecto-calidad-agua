@@ -18,13 +18,14 @@
 #include "led_status.h"
 #include "driver/gpio.h"
 #include "esp_pm.h"
- 
+
 static const char *TAG = "water";
- 
+
 #define SENSOR_PERIOD_MS      5000    // time between readings
 #define HEARTBEAT_PERIOD_MS   30000   // how often the timer runs
 #define MEASURE_TIMEOUT_MS    (3 * SENSOR_PERIOD_MS)   // max age of the last reading to consider "measuring OK"
- 
+#define VISION_PERIOD_MS      10000   // time between camera inferences
+
 // Turbidity from the light sensor (BH1750).
 // turbidity_relative = 1 - lux / LUX_CLEAN_WATER  (0 = clean, 1 = no light gets through)
 // LUX_CLEAN_WATER MUST be calibrated: measure the lux with a glass of CLEAN water,
@@ -33,7 +34,7 @@ static const char *TAG = "water";
 // Provisional scale to approach the NTU range of the training dataset (0..~72).
 // It is an approximation, not a real NTU measurement. Adjust it with tests.
 #define TURBIDITY_SCALE       50.0f
- 
+
 // Struct with all the measurements of each sample
 typedef struct {
     float tds;          // ppm
@@ -41,45 +42,47 @@ typedef struct {
     float turbidity;    // relative value (light sensor), not NTU
     float temperature;  // °C
 } reading_t;
- 
+
 // Enum with the possible states of water quality
 typedef enum {
     WATER_CLEAN,
     WATER_DOUBTFUL,
     WATER_CONTAMINATED
 } water_state_t;
- 
+
 // Kind of message travelling through mqtt_queue
 typedef enum {
     MSG_READING,     // normal reading + state
-    MSG_HEARTBEAT    // periodic "I'm alive" message from the timer
+    MSG_HEARTBEAT,   // periodic "I'm alive" message from the timer
+    MSG_CAMERA       // best detection of the Grove Vision camera
 } msg_type_t;
- 
-// Message sent to mqtt_task (from processing_task or from the heartbeat timer)
+
+// Message sent to mqtt_task (from processing_task, vision_task or the heartbeat timer)
 typedef struct {
     msg_type_t type;
     reading_t reading;      // used only by MSG_READING
     water_state_t state;    // used only by MSG_READING
     bool measuring_ok;      // used only by MSG_HEARTBEAT: false = no recent readings
     uint32_t uptime_s;      // used only by MSG_HEARTBEAT
+    vision_result_t camera; // used only by MSG_CAMERA
 } water_msg_t;
- 
+
 static QueueHandle_t sensors_queue;
 static QueueHandle_t mqtt_queue;
 static SemaphoreHandle_t sample_sem;
 static SemaphoreHandle_t alert_off_sem;   // given by the button ISR or by the MQTT "alert_off" command, taken by alert_task
- 
+
 #define BUTTON_PIN            GPIO_NUM_4
 #define BUTTON_DEBOUNCE_MS    200
- 
+
 // Tick of the last reading made by sensor_task (written by sensor_task, read by the timer)
 static volatile TickType_t last_reading_tick;
- 
+
 // Whether each real sensor was found at boot (set once in app_main, before the tasks start)
 static bool aht20_ok = false;
 static bool bh1750_ok = false;
 static bool vision_ok = false;
- 
+
 // Classification thresholds (provisional: recalibrate with the real sensors)
 #define TDS_DOUBTFUL_PPM       300
 #define TDS_CONTAMINATED_PPM   600
@@ -92,7 +95,7 @@ static bool vision_ok = false;
 // ML probability limits (probability that the water "requires treatment")
 #define ML_PROB_DOUBTFUL       0.40f   // below this: CLEAN
 #define ML_PROB_CONTAMINATED   0.60f   // above this: CONTAMINATED
- 
+
 // Provisional rule-based classifier.
 // Later this function will be replaced by the ML model.
 static water_state_t classify(const reading_t *r)
@@ -107,13 +110,13 @@ static water_state_t classify(const reading_t *r)
     }
     return WATER_CLEAN;
 }
- 
+
 // ML-based classifier. If the model fails, it falls back to the rule-based one.
 static water_state_t classify_ml(const reading_t *r, float *prob_out)
 {
     float p = ml_classifier_predict(r->ph, r->tds, r->turbidity, r->temperature);
     *prob_out = p;
- 
+
     if (p < 0.0f) {
         return classify(r);   // model error: use thresholds
     }
@@ -125,7 +128,7 @@ static water_state_t classify_ml(const reading_t *r, float *prob_out)
     }
     return WATER_CONTAMINATED;
 }
- 
+
 static const char *state_to_string(water_state_t s)
 {
     switch (s) {
@@ -135,21 +138,21 @@ static const char *state_to_string(water_state_t s)
     default:                 return "UNKNOWN";
     }
 }
- 
+
 // Simulated readings (still pending the real sensors).
 static float read_tds(void)         { return 150 + (esp_random() % 200); }            // ppm 150
 static float read_ph(void)          { return 6.5f + (esp_random() % 20) / 10.0f; }
- 
+
 // Real turbidity from the BH1750: the less light goes through the glass, the more turbid.
 // If a read fails (or the sensor was not found), it keeps the last valid value.
 static float read_turbidity(void)
 {
     static float last = 0.0f;
- 
+
     if (!bh1750_ok) {
         return last;
     }
- 
+
     float lux;
     if (bh1750_read(&lux) == ESP_OK) {
         float rel = 1.0f - lux / LUX_CLEAN_WATER;   // 0 = clean, 1 = opaque
@@ -162,17 +165,17 @@ static float read_turbidity(void)
     }
     return last;
 }
- 
+
 // Real temperature from the AHT20 (air temperature, not water).
 // If a read fails (or the sensor was not found), it keeps the last valid value.
 static float read_temperature(void)
 {
     static float last = 22.0f;
- 
+
     if (!aht20_ok) {
         return last;
     }
- 
+
     float t, h;
     if (aht20_read(&t, &h) == ESP_OK) {
         last = t;
@@ -181,7 +184,7 @@ static float read_temperature(void)
     }
     return last;
 }
- 
+
 static reading_t read_sensors(void)
 {
     reading_t r = {
@@ -192,29 +195,29 @@ static reading_t read_sensors(void)
     };
     return r;
 }
- 
+
 static void sensor_task(void *pvParameters)
 {
     while (1) {
         // TDS and pH are still simulated; turbidity (BH1750) and temperature (AHT20) are real
         reading_t r = read_sensors();
- 
+
         ESP_LOGI(TAG, "Generated: TDS=%.0f pH=%.1f Turb=%.1f T=%.1f",
                  r.tds, r.ph, r.turbidity, r.temperature);
- 
+
         // Values sent through a queue and verification
         if (xQueueSend(sensors_queue, &r, 0) != pdTRUE) {
             ESP_LOGW(TAG, "Queue full, reading dropped");
         }
         last_reading_tick = xTaskGetTickCount();
- 
+
         // Wait up to SENSOR_PERIOD_MS; wakes up earlier if the "sample" command gives the semaphore
         xSemaphoreTake(sample_sem, pdMS_TO_TICKS(SENSOR_PERIOD_MS));
     }
 }
- 
+
 #define ALERT_CONSECUTIVE 3   // consecutive CONTAMINATED readings needed to raise the alert
- 
+
 // Alert actions: print a banner on the serial monitor and drive the red LED.
 static void alert_raise(void)
 {
@@ -223,7 +226,7 @@ static void alert_raise(void)
     ESP_LOGW(TAG, "----------------------------------------");
     led_status_show(LED_STATUS_CONTAMINATED);   // red LED on
 }
- 
+
 static void alert_clear(void)
 {
     ESP_LOGI(TAG, "----------------------------------------");
@@ -231,26 +234,26 @@ static void alert_clear(void)
     ESP_LOGI(TAG, "----------------------------------------");
     led_status_show(LED_STATUS_OFF);            // LED off
 }
- 
+
 // ISR: it only gives the semaphore (no logging, no LED, nothing slow).
 // Presses closer than BUTTON_DEBOUNCE_MS are ignored (contact bounce).
 static void IRAM_ATTR button_isr_handler(void *arg)
 {
     static TickType_t last_tick = 0;
     TickType_t now = xTaskGetTickCountFromISR();
- 
+
     if ((now - last_tick) < pdMS_TO_TICKS(BUTTON_DEBOUNCE_MS)) {
         return;
     }
     last_tick = now;
- 
+
     BaseType_t woken = pdFALSE;
     xSemaphoreGiveFromISR(alert_off_sem, &woken);
     if (woken) {
         portYIELD_FROM_ISR(woken);
     }
 }
- 
+
 static void button_init(void)
 {
     gpio_config_t cfg = {
@@ -261,7 +264,7 @@ static void button_init(void)
         .intr_type = GPIO_INTR_NEGEDGE,   // pressed = falling edge
     };
     ESP_ERROR_CHECK(gpio_config(&cfg));
- 
+
     // The ISR service may already be installed by another component
     esp_err_t e = gpio_install_isr_service(0);
     if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
@@ -269,7 +272,7 @@ static void button_init(void)
     }
     ESP_ERROR_CHECK(gpio_isr_handler_add(BUTTON_PIN, button_isr_handler, NULL));
 }
- 
+
 // Blocks until the alert is silenced (physical button or MQTT "alert_off" command).
 // It uses no timeout, so it stays blocked (no CPU, light sleep allowed) the rest of the time.
 static void alert_task(void *pvParameters)
@@ -281,13 +284,13 @@ static void alert_task(void *pvParameters)
         }
     }
 }
- 
+
 static void processing_task(void *pvParameters)
 {
     reading_t r;
     int contaminated_count = 0;
     bool alert_active = false;
- 
+
     while (1) {
         // Blocks here until a reading arrives (no CPU used while waiting)
         if (xQueueReceive(sensors_queue, &r, portMAX_DELAY) == pdTRUE) {
@@ -296,7 +299,7 @@ static void processing_task(void *pvParameters)
             water_state_t rule_state = classify(&r);
             ESP_LOGI(TAG, "ML probability=%.3f -> %s (rules say %s)",
                         ml_prob, state_to_string(state), state_to_string(rule_state));
- 
+
             if (state == WATER_CONTAMINATED) {
                 contaminated_count++;
                 if (contaminated_count >= ALERT_CONSECUTIVE && !alert_active) {
@@ -310,10 +313,10 @@ static void processing_task(void *pvParameters)
                     alert_clear();
                 }
             }
- 
+
             ESP_LOGI(TAG, "Processed: TDS=%.0f pH=%.1f Turb=%.1f T=%.1f -> %s",
                      r.tds, r.ph, r.turbidity, r.temperature, state_to_string(state));
- 
+
             // Non-blocking send: if the network side is slow, drop the message
             // instead of blocking the processing
             water_msg_t msg = { .type = MSG_READING, .reading = r, .state = state };
@@ -323,12 +326,12 @@ static void processing_task(void *pvParameters)
         }
     }
 }
- 
+
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
                                int32_t event_id, void *event_data)
 {
     esp_mqtt_event_handle_t event = event_data;
- 
+
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT connected, subscribing to commands");
@@ -351,7 +354,7 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         break;
     }
 }
- 
+
 static void mqtt_task(void *pvParameters)
 {
     // Wait for WiFi before consuming messages.
@@ -359,12 +362,12 @@ static void mqtt_task(void *pvParameters)
         ESP_LOGW(TAG, "mqtt_task: waiting for WiFi...");
     }
     ESP_LOGI(TAG, "mqtt_task: WiFi connected, start consuming messages");
- 
+
     // Create and start the MQTT client
     // First address is home address --- Second address is hotspot address
     esp_mqtt_client_config_t mqtt_cfg = {.broker.address.uri = "mqtt://192.168.1.144",};
     //esp_mqtt_client_config_t mqtt_cfg = {.broker.address.uri = "mqtt://10.217.21.205",};
- 
+
     esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt_cfg);
     if (client == NULL) {
         ESP_LOGE(TAG, "Could not create the MQTT client");
@@ -373,34 +376,34 @@ static void mqtt_task(void *pvParameters)
     esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID,
                                    mqtt_event_handler, NULL);
     esp_mqtt_client_start(client);
- 
+
     water_msg_t msg;
- 
+
     while (1) {
         // Blocks until processing_task (or the heartbeat timer) sends a message
         if (xQueueReceive(mqtt_queue, &msg, portMAX_DELAY) == pdTRUE) {
             char payload[24];
- 
+
             if (msg.type == MSG_READING) {
                 ESP_LOGI(TAG, "MQTT publish: tds=%.0f ph=%.1f turb=%.1f temp=%.1f state=%s",
                          msg.reading.tds, msg.reading.ph, msg.reading.turbidity,
                          msg.reading.temperature, state_to_string(msg.state));
- 
+
                 esp_mqtt_client_publish(client, "water/node1/state",
                                         state_to_string(msg.state), 0, 1, 0);
- 
+
                 snprintf(payload, sizeof(payload), "%.0f", msg.reading.tds);
                 esp_mqtt_client_publish(client, "water/node1/tds", payload, 0, 0, 0);
- 
+
                 snprintf(payload, sizeof(payload), "%.1f", msg.reading.ph);
                 esp_mqtt_client_publish(client, "water/node1/ph", payload, 0, 0, 0);
- 
+
                 snprintf(payload, sizeof(payload), "%.1f", msg.reading.turbidity);
                 esp_mqtt_client_publish(client, "water/node1/turbidity", payload, 0, 0, 0);
- 
+
                 snprintf(payload, sizeof(payload), "%.1f", msg.reading.temperature);
                 esp_mqtt_client_publish(client, "water/node1/temperature", payload, 0, 0, 0);
- 
+
             } else if (msg.type == MSG_HEARTBEAT) {
                 if (msg.measuring_ok) {
                     snprintf(payload, sizeof(payload), "OK %lu", (unsigned long)msg.uptime_s);
@@ -409,11 +412,22 @@ static void mqtt_task(void *pvParameters)
                 }
                 ESP_LOGI(TAG, "MQTT heartbeat: %s", payload);
                 esp_mqtt_client_publish(client, "water/node1/heartbeat", payload, 0, 0, 0);
+
+            } else if (msg.type == MSG_CAMERA) {
+                if (msg.camera.valid) {
+                    snprintf(payload, sizeof(payload), "%s %u",
+                             msg.camera.target == VISION_CLASS_CLEAN ? "clean" : "turbid",
+                             msg.camera.confidence);
+                } else {
+                    snprintf(payload, sizeof(payload), "none");
+                }
+                ESP_LOGI(TAG, "MQTT camera: %s", payload);
+                esp_mqtt_client_publish(client, "water/node1/camera", payload, 0, 0, 0);
             }
         }
     }
 }
- 
+
 // Runs in the FreeRTOS timer service task: it must never block.
 // It only checks the last reading age and drops a message in mqtt_queue.
 static void heartbeat_timer_cb(TimerHandle_t timer)
@@ -424,13 +438,13 @@ static void heartbeat_timer_cb(TimerHandle_t timer)
     TickType_t last = last_reading_tick;
     TickType_t now = xTaskGetTickCount();
     bool ok = (now - last) < pdMS_TO_TICKS(MEASURE_TIMEOUT_MS);
- 
+
     if (!ok) {
         ESP_LOGW(TAG, "----------------------------------------");
         ESP_LOGW(TAG, "WARNING: NO RECENT READINGS FROM SENSORS");
         ESP_LOGW(TAG, "----------------------------------------");
     }
- 
+
     water_msg_t msg = {
         .type = MSG_HEARTBEAT,
         .measuring_ok = ok,
@@ -438,29 +452,33 @@ static void heartbeat_timer_cb(TimerHandle_t timer)
     };
     xQueueSend(mqtt_queue, &msg, 0);
 }
- 
-// Debug only: repeats the I2C scan so it can be seen even if the serial monitor
-// connects late. Remove it once the Grove Vision is integrated.
-static void i2c_scan_task(void *pvParameters)
+
+// Grove Vision AI V1: runs one inference every VISION_PERIOD_MS and sends the
+// best detection (clean / turbid + confidence) to mqtt_task.
+static void vision_task(void *pvParameters)
 {
-    // Give the serial monitor time to connect, so the first logs are not lost
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    // Let WiFi and the other sensors settle before using the shared I2C bus
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    vision_recover();   // reboots the module if it was left in a bad state
 
-    if (vision_ok) {
-        vision_recover();   // reboots the module if it was left in a bad state
-    }
-
+    int failures = 0;
     while (1) {
-        if (vision_ok) {
-            vision_log_info();
-            if (vision_detect_once() != ESP_OK) {
-                vision_recover();   // if an inference gets stuck, reboot the module
+        vision_result_t best;
+        if (vision_classify_once(&best) == ESP_OK) {
+            failures = 0;
+            water_msg_t msg = { .type = MSG_CAMERA, .camera = best };
+            if (xQueueSend(mqtt_queue, &msg, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "mqtt_queue full, camera message dropped");
             }
+        } else {
+            failures++;
+            ESP_LOGW(TAG, "Camera inference failed (%d in a row)", failures);
+            vision_recover();   // if an inference gets stuck, reboot the module
         }
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        vTaskDelay(pdMS_TO_TICKS(VISION_PERIOD_MS));
     }
 }
- 
+
 void app_main(void)
 {
     // Silence all components except our own tag
@@ -490,7 +508,7 @@ void app_main(void)
     ESP_ERROR_CHECK(i2c_bus_init());
     i2c_bus_scan();   // debug only: remove it once the Grove Vision is integrated
 
-    // Grove Vision AI V1: attach it to the bus (the test runs later in i2c_scan_task)
+    // Grove Vision AI V1: attach it to the bus (inferences run later in vision_task)
     vision_ok = (vision_init() == ESP_OK);
     if (!vision_ok) {
         ESP_LOGW(TAG, "vision_init failed: Grove Vision not attached to the bus");
@@ -548,7 +566,9 @@ void app_main(void)
     xTaskCreate(sensor_task,     "sensors",    4096, NULL, 5, NULL);
     xTaskCreate(processing_task, "processing", 8192, NULL, 4, NULL);
     xTaskCreate(alert_task,      "alert",      3072, NULL, 3, NULL);
-    //xTaskCreate(i2c_scan_task,   "i2c_scan",   3072, NULL, 2, NULL);
+    if (vision_ok) {
+        xTaskCreate(vision_task, "vision",     4096, NULL, 2, NULL);
+    }
     button_init();
 
     // WiFi init creates the event group that mqtt_task waits on,
