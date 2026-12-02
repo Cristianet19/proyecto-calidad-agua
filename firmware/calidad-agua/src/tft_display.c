@@ -1,5 +1,7 @@
 #include "tft_display.h"
 
+#include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,26 +15,46 @@
 #define TFT_TASK_STACK    4096
 #define TFT_TASK_PRIORITY 2
 
-// Layout: a 2x2 grid on the 320x240 screen, one box per magnitude
+#define ARRAY_LEN(a)      ((int)(sizeof(a) / sizeof((a)[0])))
+#define PI_F              3.14159265f
+
+// ---- Layout: a 2x2 grid on the 320x240 screen, one gauge per cell ----
 #define GRID_COLS   2
 #define GRID_ROWS   2
 #define CELL_MARGIN 2
 #define CELL_W      (ILI9341_WIDTH / GRID_COLS - 2 * CELL_MARGIN)    // 156 px
 #define CELL_H      (ILI9341_HEIGHT / GRID_ROWS - 2 * CELL_MARGIN)   // 116 px
 
-// Text lines inside a box (y offset from the top of the box)
-#define LABEL_SCALE 2
-#define LABEL_Y     10
-#define VALUE_SCALE 4
-#define VALUE_Y     40
-#define LEVEL_SCALE 2
-#define LEVEL_Y     88
+// A cell is drawn in horizontal bands, so only a small RAM buffer is needed (156 x 29 px, about 9 KB)
+#define BAND_H      29
+_Static_assert(CELL_H % BAND_H == 0, "BAND_H must divide CELL_H");
 
-#define GLYPH_HEIGHT 7   // Height of the 5x7 font, in pixels
+// ---- Gauge geometry (pixels, relative to the top-left corner of the cell) ----
+#define GAUGE_CX    (CELL_W / 2)
+#define GAUGE_CY    80
+#define R_OUT       58      // outer radius of the colored arc
+#define R_IN        44      // inner radius of the colored arc
+#define R_NEEDLE    50
+#define R_HUB       5
+#define NEEDLE_HALF_WIDTH 1.5f
+#define TITLE_Y     4
+#define MINMAX_Y    (GAUGE_CY + 5)
+#define MINMAX_DX   ((R_OUT + R_IN) / 2)
+#define VALUE_Y     92
+#define BORDER_W    2
 
-// A text line is drawn into this buffer and sent to the screen in one go.
-// It is sized for the tallest line (the value).
-#define LINE_BUF_PIXELS (CELL_W * GLYPH_HEIGHT * VALUE_SCALE)
+#define GLYPH_H     7       // Height of the 5x7 font, in pixels
+
+// ---- Colors (RGB565) ----
+#define COLOR_BG       ILI9341_RGB565(22, 26, 34)
+#define COLOR_BORDER   ILI9341_RGB565(60, 68, 84)
+#define COLOR_TITLE    ILI9341_RGB565(210, 215, 225)
+#define COLOR_DIM      ILI9341_RGB565(150, 160, 175)
+#define COLOR_GREEN    ILI9341_RGB565(0, 170, 70)
+#define COLOR_AMBER    ILI9341_RGB565(255, 190, 0)
+#define COLOR_RED      ILI9341_RGB565(220, 50, 50)
+#define COLOR_BLUE     ILI9341_RGB565(60, 140, 220)
+#define COLOR_NEEDLE   ILI9341_WHITE
 
 enum {
     CELL_TDS = 0,
@@ -42,26 +64,39 @@ enum {
     CELL_COUNT,
 };
 
+// A zone of the gauge: from the end of the previous zone up to "upto" (exclusive)
 typedef struct {
-    uint16_t bg;
-    uint16_t fg;
-    const char *text;   // Short text shown at the bottom of the box
-} level_style_t;
+    float upto;
+    uint16_t color;
+} zone_t;
 
-static const char *TAG = "tft_display";
+typedef struct {
+    const char *title;      // Name shown above the gauge
+    const char *min_text;   // Label under the left end of the arc
+    const char *max_text;   // Label under the right end of the arc
+    int decimals;           // Decimals of the value shown
+    float min;
+    float max;
+    const zone_t *zones;
+    int zone_count;
+} gauge_t;
 
-static const char *const LABELS[CELL_COUNT] = {
-    [CELL_TDS]         = "TDS PPM",
-    [CELL_PH]          = "PH",
-    [CELL_TURBIDITY]   = "TURBIDITY",
-    [CELL_TEMPERATURE] = "TEMP C",
-};
+// The zones match the thresholds of classify() in main.c (keep them in sync if you change them):
+//   TDS: doubtful from 300 ppm, contaminated from 600 ppm
+//   pH: clean 6.5 - 8.5, doubtful 6.0 - 6.5 and 8.5 - 9.0, contaminated outside
+//   Turbidity: doubtful from 1, contaminated from 4 (the scale ends at 10: adjust it after calibrating)
+//   Temperature: no judgement (neutral blue)
+static const zone_t TDS_ZONES[]  = {{300, COLOR_GREEN}, {600, COLOR_AMBER}, {1000, COLOR_RED}};
+static const zone_t PH_ZONES[]   = {{6.0f, COLOR_RED}, {6.5f, COLOR_AMBER}, {8.5f, COLOR_GREEN},
+                                    {9.0f, COLOR_AMBER}, {14.0f, COLOR_RED}};
+static const zone_t TURB_ZONES[] = {{1.0f, COLOR_GREEN}, {4.0f, COLOR_AMBER}, {10.0f, COLOR_RED}};
+static const zone_t TEMP_ZONES[] = {{50.0f, COLOR_BLUE}};
 
-static const level_style_t LEVEL_STYLE[] = {
-    [TFT_LEVEL_NONE]    = {ILI9341_RGB565(40, 60, 100), ILI9341_WHITE, ""},
-    [TFT_LEVEL_OK]      = {ILI9341_RGB565(0, 130, 50),  ILI9341_WHITE, "OK"},
-    [TFT_LEVEL_WARNING] = {ILI9341_RGB565(255, 190, 0), ILI9341_BLACK, "WARNING"},
-    [TFT_LEVEL_BAD]     = {ILI9341_RGB565(200, 30, 30), ILI9341_WHITE, "ALERT"},
+static const gauge_t GAUGES[CELL_COUNT] = {
+    [CELL_TDS]         = {"TDS PPM",   "0", "1000", 0, 0.0f, 1000.0f, TDS_ZONES,  ARRAY_LEN(TDS_ZONES)},
+    [CELL_PH]          = {"PH",        "0", "14",   1, 0.0f, 14.0f,   PH_ZONES,   ARRAY_LEN(PH_ZONES)},
+    [CELL_TURBIDITY]   = {"TURBIDITY", "0", "10",   1, 0.0f, 10.0f,   TURB_ZONES, ARRAY_LEN(TURB_ZONES)},
+    [CELL_TEMPERATURE] = {"TEMP C",    "0", "50",   1, 0.0f, 50.0f,   TEMP_ZONES, ARRAY_LEN(TEMP_ZONES)},
 };
 
 // 5x7 font, one byte per column (bit 0 = top row).
@@ -110,9 +145,22 @@ static const uint8_t FONT5X7[][5] = {
     {0x61, 0x51, 0x49, 0x45, 0x43}, // 'Z'
 };
 
+static const char *TAG = "tft_display";
+
 static QueueHandle_t s_queue;                 // Length 1: it always holds only the newest readings
-static uint16_t s_line[LINE_BUF_PIXELS];      // Pixels of the text line being drawn
-static uint8_t s_last_level[CELL_COUNT];      // Level each box was last painted with
+static uint16_t s_band[CELL_W * BAND_H];      // The band of the cell being drawn
+static int s_band_y0;                         // First row (inside the cell) of the current band
+
+// ---- Drawing primitives. All coordinates are relative to the cell; pixels outside the band are skipped ----
+
+static void put(int x, int y, uint16_t color)
+{
+    int ry = y - s_band_y0;
+    if (x < 0 || x >= CELL_W || ry < 0 || ry >= BAND_H) {
+        return;
+    }
+    s_band[ry * CELL_W + x] = color;
+}
 
 static int glyph_index(char c)
 {
@@ -128,87 +176,183 @@ static int glyph_index(char c)
     return 0;   // Unknown characters are drawn as a space
 }
 
-// Draws one centered line of text over a background of the box width and sends it to the screen.
-// Since the whole line is repainted with its background, the previous text disappears.
-static void draw_line(int box_x, int y, const char *text, int scale, uint16_t fg, uint16_t bg)
+static void draw_text(int x, int y, const char *text, int scale, uint16_t color)
 {
-    if (scale > VALUE_SCALE) {
-        scale = VALUE_SCALE;
+    if (y + GLYPH_H * scale <= s_band_y0 || y >= s_band_y0 + BAND_H) {
+        return;   // The text is entirely outside this band
     }
-    const int w = CELL_W;
-    const int h = GLYPH_HEIGHT * scale;
-
-    for (int i = 0; i < w * h; i++) {
-        s_line[i] = bg;
-    }
-
-    int len = (int)strlen(text);
-    int text_w = (len > 0) ? len * 6 * scale - scale : 0;
-    int x0 = (w - text_w) / 2;
-    if (x0 < 0) {
-        x0 = 0;
-    }
-
-    for (int n = 0; n < len; n++) {
-        const uint8_t *glyph = FONT5X7[glyph_index(text[n])];
-        int cx = x0 + n * 6 * scale;
+    for (; *text != '\0'; text++) {
+        const uint8_t *glyph = FONT5X7[glyph_index(*text)];
         for (int col = 0; col < 5; col++) {
-            for (int row = 0; row < GLYPH_HEIGHT; row++) {
+            for (int row = 0; row < GLYPH_H; row++) {
                 if (!(glyph[col] & (1 << row))) {
                     continue;
                 }
                 for (int dy = 0; dy < scale; dy++) {
                     for (int dx = 0; dx < scale; dx++) {
-                        int px = cx + col * scale + dx;
-                        int py = row * scale + dy;
-                        if (px >= 0 && px < w) {
-                            s_line[py * w + px] = fg;
-                        }
+                        put(x + col * scale + dx, y + row * scale + dy, color);
                     }
                 }
             }
         }
+        x += 6 * scale;   // 5 columns + 1 column of spacing
     }
-
-    ili9341_draw_bitmap(box_x, y, w, h, s_line);
 }
 
-static void draw_cell(int index, const char *value, tft_level_t level)
+static void draw_text_centered(int cx, int y, const char *text, int scale, uint16_t color)
 {
-    if ((int)level < 0 || (int)level > TFT_LEVEL_BAD) {
-        level = TFT_LEVEL_NONE;
+    int width = (int)strlen(text) * 6 * scale - scale;
+    draw_text(cx - width / 2, y, text, scale, color);
+}
+
+static void draw_border(uint16_t color)
+{
+    for (int t = 0; t < BORDER_W; t++) {
+        for (int x = 0; x < CELL_W; x++) {
+            put(x, t, color);
+            put(x, CELL_H - 1 - t, color);
+        }
+        for (int y = s_band_y0; y < s_band_y0 + BAND_H; y++) {
+            put(t, y, color);
+            put(CELL_W - 1 - t, y, color);
+        }
     }
-    const level_style_t *style = &LEVEL_STYLE[level];
+}
 
-    int x = (index % GRID_COLS) * (ILI9341_WIDTH / GRID_COLS) + CELL_MARGIN;
-    int y = (index / GRID_COLS) * (ILI9341_HEIGHT / GRID_ROWS) + CELL_MARGIN;
+// Color of the zone that contains the value (values out of range use the first or last zone)
+static uint16_t zone_color(const gauge_t *g, float v)
+{
+    for (int i = 0; i < g->zone_count; i++) {
+        if (v < g->zones[i].upto) {
+            return g->zones[i].color;
+        }
+    }
+    return g->zones[g->zone_count - 1].color;
+}
 
-    // The box background is repainted only when its level (color) changes
-    if (s_last_level[index] != (uint8_t)level) {
-        ili9341_fill_rect(x, y, CELL_W, CELL_H, style->bg);
-        s_last_level[index] = (uint8_t)level;
+// Half ring (upper semicircle) split in colored zones: minimum on the left, maximum on the right
+static void draw_arc(const gauge_t *g)
+{
+    int y_start = GAUGE_CY - R_OUT;
+    int y_end = GAUGE_CY;
+    if (y_start < s_band_y0) y_start = s_band_y0;
+    if (y_end > s_band_y0 + BAND_H - 1) y_end = s_band_y0 + BAND_H - 1;
+
+    for (int y = y_start; y <= y_end; y++) {
+        int dy = GAUGE_CY - y;   // >= 0: above the center
+        for (int x = GAUGE_CX - R_OUT; x <= GAUGE_CX + R_OUT; x++) {
+            int dx = x - GAUGE_CX;
+            int r2 = dx * dx + dy * dy;
+            if (r2 < R_IN * R_IN || r2 > R_OUT * R_OUT) {
+                continue;
+            }
+            float angle = atan2f((float)dy, (float)dx);       // 0 (right) .. PI (left)
+            float frac = 1.0f - angle / PI_F;                  // 0 (left) .. 1 (right)
+            put(x, y, zone_color(g, g->min + frac * (g->max - g->min)));
+        }
+    }
+}
+
+static void draw_needle(float frac)
+{
+    float angle = PI_F * (1.0f - frac);
+    float vx = R_NEEDLE * cosf(angle);
+    float vy = -R_NEEDLE * sinf(angle);   // Screen Y grows downwards
+    float len2 = vx * vx + vy * vy;
+
+    int x_min = GAUGE_CX + (int)floorf(fminf(0.0f, vx)) - 2;
+    int x_max = GAUGE_CX + (int)ceilf(fmaxf(0.0f, vx)) + 2;
+    int y_min = GAUGE_CY + (int)floorf(fminf(0.0f, vy)) - 2;
+    int y_max = GAUGE_CY + (int)ceilf(fmaxf(0.0f, vy)) + 2;
+    if (y_min < s_band_y0) y_min = s_band_y0;
+    if (y_max > s_band_y0 + BAND_H - 1) y_max = s_band_y0 + BAND_H - 1;
+
+    for (int y = y_min; y <= y_max; y++) {
+        for (int x = x_min; x <= x_max; x++) {
+            float wx = (float)(x - GAUGE_CX);
+            float wy = (float)(y - GAUGE_CY);
+            float t = (wx * vx + wy * vy) / len2;   // Position of the closest point of the segment
+            if (t < 0.0f) t = 0.0f;
+            if (t > 1.0f) t = 1.0f;
+            float ex = wx - t * vx;
+            float ey = wy - t * vy;
+            if (ex * ex + ey * ey <= NEEDLE_HALF_WIDTH * NEEDLE_HALF_WIDTH) {
+                put(x, y, COLOR_NEEDLE);
+            }
+        }
+    }
+}
+
+// Round hub at the base of the needle
+static void draw_hub(void)
+{
+    int y_min = GAUGE_CY - R_HUB;
+    int y_max = GAUGE_CY + R_HUB;
+    if (y_min < s_band_y0) y_min = s_band_y0;
+    if (y_max > s_band_y0 + BAND_H - 1) y_max = s_band_y0 + BAND_H - 1;
+
+    for (int y = y_min; y <= y_max; y++) {
+        for (int x = GAUGE_CX - R_HUB; x <= GAUGE_CX + R_HUB; x++) {
+            int dx = x - GAUGE_CX;
+            int dy = y - GAUGE_CY;
+            int r2 = dx * dx + dy * dy;
+            if (r2 <= 4) {
+                put(x, y, COLOR_BG);
+            } else if (r2 <= R_HUB * R_HUB) {
+                put(x, y, COLOR_NEEDLE);
+            }
+        }
+    }
+}
+
+// Draws one whole gauge cell, band by band, and sends it to the screen
+static void render_cell(int index, bool has_value, float value)
+{
+    const gauge_t *g = &GAUGES[index];
+
+    char text[16] = "--";
+    uint16_t value_color = COLOR_DIM;
+    uint16_t border_color = COLOR_BORDER;
+    float frac = 0.0f;
+    if (has_value) {
+        snprintf(text, sizeof(text), "%.*f", g->decimals, value);
+        value_color = zone_color(g, value);
+        border_color = value_color;   // The border shows the state of this magnitude at a glance
+        frac = (value - g->min) / (g->max - g->min);
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
     }
 
-    draw_line(x, y + LABEL_Y, LABELS[index], LABEL_SCALE, style->fg, style->bg);
-    draw_line(x, y + VALUE_Y, value, VALUE_SCALE, style->fg, style->bg);
-    draw_line(x, y + LEVEL_Y, style->text, LEVEL_SCALE, style->fg, style->bg);
+    int x0 = (index % GRID_COLS) * (ILI9341_WIDTH / GRID_COLS) + CELL_MARGIN;
+    int y0 = (index / GRID_COLS) * (ILI9341_HEIGHT / GRID_ROWS) + CELL_MARGIN;
+
+    for (int band = 0; band < CELL_H / BAND_H; band++) {
+        s_band_y0 = band * BAND_H;
+        for (int i = 0; i < CELL_W * BAND_H; i++) {
+            s_band[i] = COLOR_BG;
+        }
+
+        draw_border(border_color);
+        draw_text_centered(GAUGE_CX, TITLE_Y, g->title, 2, COLOR_TITLE);
+        draw_arc(g);
+        draw_text_centered(GAUGE_CX - MINMAX_DX, MINMAX_Y, g->min_text, 1, COLOR_DIM);
+        draw_text_centered(GAUGE_CX + MINMAX_DX, MINMAX_Y, g->max_text, 1, COLOR_DIM);
+        if (has_value) {
+            draw_needle(frac);
+        }
+        draw_hub();
+        draw_text_centered(GAUGE_CX, VALUE_Y, text, 3, value_color);
+
+        ili9341_draw_bitmap(x0, y0 + s_band_y0, CELL_W, BAND_H, s_band);
+    }
 }
 
 static void draw_all(const tft_readings_t *r)
 {
-    char text[16];
-
-    snprintf(text, sizeof(text), "%.0f", r->tds);
-    draw_cell(CELL_TDS, text, r->tds_level);
-
-    snprintf(text, sizeof(text), "%.1f", r->ph);
-    draw_cell(CELL_PH, text, r->ph_level);
-
-    snprintf(text, sizeof(text), "%.1f", r->turbidity);
-    draw_cell(CELL_TURBIDITY, text, r->turbidity_level);
-
-    snprintf(text, sizeof(text), "%.1f", r->temperature);
-    draw_cell(CELL_TEMPERATURE, text, r->temperature_level);
+    render_cell(CELL_TDS,         isfinite(r->tds),         r->tds);
+    render_cell(CELL_PH,          isfinite(r->ph),          r->ph);
+    render_cell(CELL_TURBIDITY,   isfinite(r->turbidity),   r->turbidity);
+    render_cell(CELL_TEMPERATURE, isfinite(r->temperature), r->temperature);
 }
 
 static void tft_display_task(void *arg)
@@ -234,10 +378,9 @@ esp_err_t tft_display_init(void)
 
     ili9341_fill_screen(ILI9341_BLACK);
 
-    // Empty boxes until the first readings arrive
-    memset(s_last_level, 0xFF, sizeof(s_last_level));
+    // Empty gauges until the first readings arrive
     for (int i = 0; i < CELL_COUNT; i++) {
-        draw_cell(i, "--", TFT_LEVEL_NONE);
+        render_cell(i, false, 0.0f);
     }
 
     s_queue = xQueueCreate(1, sizeof(tft_readings_t));

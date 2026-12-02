@@ -18,7 +18,7 @@
 // ---- Orientation: landscape, 320 x 240 ----
 // MADCTL register: 0x28 = landscape, BGR color order.
 // If the image is rotated 180 degrees use 0xE8. If red and blue are swapped, clear the BGR bit (0x20).
-#define ILI9341_MADCTL       0x28
+#define ILI9341_MADCTL       0xE8
 #define ILI9341_WIDTH        320
 #define ILI9341_HEIGHT       240
 

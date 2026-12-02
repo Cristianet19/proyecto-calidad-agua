@@ -17,6 +17,7 @@
 #include "vision.h"
 #include "led_status.h"
 #include "display.h"
+#include "tft_display.h"
 #include "driver/gpio.h"
 #include "esp_pm.h"
 
@@ -323,6 +324,15 @@ static void processing_task(void *pvParameters)
             // Screen 1: state given by the ML model (non-blocking, it only posts to a queue)
             display_show_ml_state(to_display_ml_state(state));
 
+            // TFT: current value of each magnitude as a gauge (non-blocking, it only posts to a queue)
+            tft_readings_t tft = {
+                .tds         = r.tds,
+                .ph          = r.ph,
+                .turbidity   = r.turbidity,
+                .temperature = r.temperature,
+            };
+            tft_display_show_readings(&tft);
+
             if (state == WATER_CONTAMINATED) {
                 contaminated_count++;
                 if (contaminated_count >= ALERT_CONSECUTIVE && !alert_active) {
@@ -518,6 +528,8 @@ void app_main(void)
     esp_log_level_set("bh1750", ESP_LOG_INFO);
     esp_log_level_set("vision", ESP_LOG_INFO);
     esp_log_level_set("display", ESP_LOG_INFO);
+    esp_log_level_set("tft_display", ESP_LOG_INFO);
+    esp_log_level_set("ili9341", ESP_LOG_INFO);
 
     // Power management: scale the CPU frequency and enter light sleep when idle
 #ifdef CONFIG_PM_ENABLE
@@ -565,6 +577,12 @@ void app_main(void)
     }
     if (display_init(shared_bus) != ESP_OK) {
         ESP_LOGW(TAG, "display_init failed: the screens will not work");
+    }
+
+    // TFT 2.8" (SPI on GPIO 14/25/26/27/16): four gauges with the current readings.
+    // If it fails, the system keeps running without it.
+    if (tft_display_init() != ESP_OK) {
+        ESP_LOGW(TAG, "tft_display_init failed: the TFT will not work");
     }
 
     // Alert LED (starts turned off)
