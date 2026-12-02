@@ -16,6 +16,7 @@
 #include "bh1750.h"
 #include "vision.h"
 #include "led_status.h"
+#include "display.h"
 #include "driver/gpio.h"
 #include "esp_pm.h"
 
@@ -137,6 +138,25 @@ static const char *state_to_string(water_state_t s)
     case WATER_CONTAMINATED: return "CONTAMINATED";
     default:                 return "UNKNOWN";
     }
+}
+
+// Water state (ML) -> text shown on screen 1
+static display_ml_state_t to_display_ml_state(water_state_t s)
+{
+    switch (s) {
+    case WATER_CLEAN:    return DISPLAY_ML_CLEAN;
+    case WATER_DOUBTFUL: return DISPLAY_ML_DOUBTFUL;
+    default:             return DISPLAY_ML_CONTAMINATED;
+    }
+}
+
+// Camera detection -> text shown on screen 2 (turbid is shown as CONTAMINATED)
+static display_camera_state_t to_display_camera_state(const vision_result_t *r)
+{
+    if (!r->valid) {
+        return DISPLAY_CAM_NONE;
+    }
+    return (r->target == VISION_CLASS_CLEAN) ? DISPLAY_CAM_CLEAN : DISPLAY_CAM_CONTAMINATED;
 }
 
 // Simulated readings (still pending the real sensors).
@@ -299,6 +319,9 @@ static void processing_task(void *pvParameters)
             water_state_t rule_state = classify(&r);
             ESP_LOGI(TAG, "ML probability=%.3f -> %s (rules say %s)",
                         ml_prob, state_to_string(state), state_to_string(rule_state));
+
+            // Screen 1: state given by the ML model (non-blocking, it only posts to a queue)
+            display_show_ml_state(to_display_ml_state(state));
 
             if (state == WATER_CONTAMINATED) {
                 contaminated_count++;
@@ -466,6 +489,10 @@ static void vision_task(void *pvParameters)
         vision_result_t best;
         if (vision_classify_once(&best) == ESP_OK) {
             failures = 0;
+
+            // Screen 2: state given by the camera (non-blocking, it only posts to a queue)
+            display_show_camera_state(to_display_camera_state(&best));
+
             water_msg_t msg = { .type = MSG_CAMERA, .camera = best };
             if (xQueueSend(mqtt_queue, &msg, 0) != pdTRUE) {
                 ESP_LOGW(TAG, "mqtt_queue full, camera message dropped");
@@ -490,6 +517,7 @@ void app_main(void)
     esp_log_level_set("aht20", ESP_LOG_INFO);
     esp_log_level_set("bh1750", ESP_LOG_INFO);
     esp_log_level_set("vision", ESP_LOG_INFO);
+    esp_log_level_set("display", ESP_LOG_INFO);
 
     // Power management: scale the CPU frequency and enter light sleep when idle
 #ifdef CONFIG_PM_ENABLE
@@ -526,6 +554,17 @@ void app_main(void)
     bh1750_ok = (err == ESP_OK);
     if (!bh1750_ok) {
         ESP_LOGW(TAG, "BH1750 not found (%s): turbidity will not be real", esp_err_to_name(err));
+    }
+
+    // OLED screens: screen 2 (camera) is added to the shared I2C bus (GPIO 21/22),
+    // screen 1 (ML) creates its own bus (GPIO 5/13). If a screen fails, the system keeps running.
+    i2c_master_bus_handle_t shared_bus = NULL;
+    if (i2c_master_get_bus_handle(I2C_NUM_0, &shared_bus) != ESP_OK) {
+        ESP_LOGW(TAG, "Could not get the shared I2C bus: screen 2 will not work");
+        shared_bus = NULL;
+    }
+    if (display_init(shared_bus) != ESP_OK) {
+        ESP_LOGW(TAG, "display_init failed: the screens will not work");
     }
 
     // Alert LED (starts turned off)
